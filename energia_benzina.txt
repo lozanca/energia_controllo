@@ -1,0 +1,156 @@
+type: custom:button-card
+entity: sensor.batterie_stato_della_capacita
+show_icon: false
+show_name: false
+show_state: false
+triggers_update: all
+tap_action:
+  action: more-info
+variables:
+  chiave: autonomia_casa
+  capacita_kwh: 10
+  riserva: 10
+  casa: sensor.module_din_connesso_1_potenza
+  fv: sensor.contatore_di_energia_potenza_attiva
+  batteria_potenza: sensor.batterie_potenza_di_carica_scarica
+  carichi:
+    - - sensor.forno_potenza
+      - Forno
+    - - sensor.induzione_potenza
+      - Induzione
+    - - sensor.asciugatrice_potenza
+      - Asciugatrice
+    - - sensor.lavatrice_potenza
+      - Lavatrice
+    - - sensor.lavastoviglie_potenza
+      - Lavastoviglie
+    - - sensor.stampante_3d_potenza
+      - Stampante 3D
+custom_fields:
+  corpo: |
+    [[[
+      const v = variables;
+      // ---------- storico ultima ora (cache 1 min) ----------
+      const K = v.chiave; window.__zc = window.__zc || {};
+      const C = window.__zc[K] || {};
+      if (!C.loading && (!C.t || Date.now() - C.t > 60000)) {
+        C.loading = true; window.__zc[K] = C;
+        hass.callWS({ type: 'history/history_during_period',
+                      start_time: new Date(Date.now() - 3600e3).toISOString(),
+                      entity_ids: [v.casa, v.fv], minimal_response: true, no_attributes: true,
+                      significant_changes_only: false })
+          .then(r => { window.__zc[K] = { t: Date.now(), data: r }; })
+          .catch(() => { window.__zc[K] = { t: Date.now(), data: C.data || {} }; });
+      }
+      const H = (window.__zc[K] && window.__zc[K].data) || {};
+      const n = id => { const x = parseFloat(states[id]?.state); return isNaN(x) ? 0 : x; };
+      const now = Date.now(), t0 = now - 3600e3;
+      // media pesata nel tempo
+      const mediaOra = (id) => {
+        const p = (H[id] || []).map(e => [Math.max(t0, e.lu * 1000), parseFloat(e.s)]).filter(e => !isNaN(e[1]));
+        p.push([now, n(id)]);
+        if (p.length < 2) return n(id);
+        let s = 0; for (let i = 1; i < p.length; i++) s += p[i - 1][1] * (p[i][0] - p[i - 1][0]);
+        return s / (p[p.length - 1][0] - p[0][0] || 1);
+      };
+
+      const soc = parseFloat(entity?.state);
+      const cap = v.capacita_kwh, ris = v.riserva;
+      const pBatt = n(v.batteria_potenza);
+      const nettoOra = Math.max(0, mediaOra(v.casa) - mediaOra(v.fv));
+      const nettoAdesso = Math.max(0, n(v.casa) - n(v.fv));
+      const netto = nettoOra * .6 + nettoAdesso * .4;           // pesa anche il "subito"
+      const energia = Math.max(0, (soc - ris) / 100 * cap * 1000); // Wh utilizzabili
+
+      const hhmm = t => new Date(t).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+      const durata = h => { const m = Math.round(h * 60); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`; };
+      const kw = w => (w / 1000).toFixed(2).replace('.', ',');
+
+      // ---------- stato ----------
+      let titolo, sotto, col, ore = null;
+      if (isNaN(soc)) { titolo = '—'; sotto = 'Batteria non disponibile'; col = '#8a9099'; }
+      else if (pBatt > 30) {
+        const h = (100 - soc) / 100 * cap * 1000 / pBatt;
+        titolo = soc >= 99 ? 'Carica' : hhmm(now + h * 3600e3);
+        sotto = soc >= 99 ? 'Batteria piena' : `piena tra ${durata(h)} · carica a ${kw(pBatt)} kW`;
+        col = '#8fbf9f';
+      } else if (soc <= ris + 0.5) {
+        titolo = 'Riserva'; sotto = 'La casa va sulla rete'; col = '#d98a8a';
+      } else if (netto < 40) {
+        titolo = '∞'; sotto = 'Il sole copre tutti i consumi'; col = '#d9b26f';
+      } else {
+        ore = energia / netto;
+        titolo = ore > 24 ? '> 24 h' : hhmm(now + ore * 3600e3);
+        sotto = `autonomia ${durata(ore)} · consumo ${kw(netto)} kW`;
+        col = ore < 2 ? '#d98a8a' : ore < 5 ? '#d9b26f' : '#c3c8cf';
+      }
+
+      // ---------- arco tachimetro ----------
+      const CX = 150, CY = 140, R = 110;
+      const pt = p => { const a = Math.PI * (1 - p / 100); return [CX + R * Math.cos(a), CY - R * Math.sin(a)]; };
+      const arco = (p1, p2) => { const [x1, y1] = pt(p1), [x2, y2] = pt(p2);
+        return `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${R} ${R} 0 0 1 ${x2.toFixed(1)} ${y2.toFixed(1)}`; };
+      const socC = isNaN(soc) ? 0 : Math.max(0, Math.min(100, soc));
+      const colArco = socC <= ris ? '#d98a8a' : socC < 30 ? '#d9b26f' : '#8fbf9f';
+      let svg = `<path d="${arco(0, 100)}" stroke="#2a2f36" stroke-width="14" fill="none" stroke-linecap="round"/>
+                 <path d="${arco(0, ris)}" stroke="#4a2f31" stroke-width="14" fill="none" stroke-linecap="round"/>`;
+      if (socC > 0.5) svg += `<path d="${arco(0, socC)}" stroke="${colArco}" stroke-width="14" fill="none" stroke-linecap="round"
+                                style="filter:drop-shadow(0 0 6px ${colArco}66)"/>`;
+      for (let p = 0; p <= 100; p += 10) {
+        const a = Math.PI * (1 - p / 100);
+        const r1 = R - 13, r2 = R - (p % 50 ? 17 : 21);
+        svg += `<line x1="${CX + r1 * Math.cos(a)}" y1="${CY - r1 * Math.sin(a)}" x2="${CX + r2 * Math.cos(a)}" y2="${CY - r2 * Math.sin(a)}"
+                  stroke="${p % 50 ? '#3a4049' : '#6b717a'}" stroke-width="1.2"/>`;
+      }
+      const [px, py] = pt(socC);
+      svg += `<circle cx="${px}" cy="${py}" r="9" fill="#1c1f24" stroke="${colArco}" stroke-width="2.5"/>`;
+      svg += `<text x="${CX - R}" y="${CY + 18}" font-size="9" fill="#6b717a" text-anchor="middle">E</text>
+              <text x="${CX + R}" y="${CY + 18}" font-size="9" fill="#6b717a" text-anchor="middle">F</text>`;
+
+      // ---------- consigli eco ----------
+      let eco = '';
+      if (ore !== null && ore < 24) {
+        const attivi = v.carichi.map(([id, nome]) => [nome, n(id)]).filter(c => c[1] > 80 && c[1] < netto)
+                         .sort((a, b) => b[1] - a[1]).slice(0, 2);
+        eco = attivi.map(([nome, w]) => {
+          const guadagno = energia / (netto - w) - ore;
+          return `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-top:6px">
+              <span style="display:flex;align-items:center;gap:6px;color:#e6e8eb">
+                <ha-icon icon="mdi:leaf" style="--mdc-icon-size:15px;color:#8fbf9f"></ha-icon>Spegni ${nome}</span>
+              <span style="color:#8fbf9f">+ ${durata(Math.min(guadagno, 48))}</span></div>`;
+        }).join('');
+      }
+
+      return `
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:16px;font-weight:500;color:#e6e8eb">Autonomia casa</span>
+          <span style="font-size:11px;color:#c3c8cf;background:#2f343c;padding:3px 10px;border-radius:10px">
+            ${(Math.max(0, socC - ris) / 100 * cap).toFixed(1).replace('.', ',')} kWh utili</span></div>
+        <div style="position:relative;margin-top:6px">
+          <svg viewBox="0 0 300 165" style="width:100%;display:block">${svg}</svg>
+          <div style="position:absolute;left:0;right:0;top:40%;text-align:center">
+            <div style="font-size:11px;color:#aab0b8">${pBatt > 30 ? 'carica completa alle' : (ore !== null ? 'la casa va avanti fino alle' : '')}</div>
+            <div style="font-size:38px;font-weight:300;color:${col};line-height:1.1">${titolo}</div>
+            <div style="font-size:11px;color:#aab0b8;margin-top:2px">${sotto}</div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:6px;padding:10px;background:#23272e;border-radius:12px">
+          <div><div style="font-size:15px;color:#e6e8eb">${isNaN(soc) ? '—' : Math.round(soc)}%</div><div style="font-size:10px;color:#aab0b8">batteria</div></div>
+          <div><div style="font-size:15px;color:#e6e8eb">${kw(Math.abs(pBatt))} kW</div><div style="font-size:10px;color:#aab0b8">${pBatt > 30 ? 'in carica' : pBatt < -30 ? 'in scarica' : 'ferma'}</div></div>
+          <div><div style="font-size:15px;color:#e6e8eb">${kw(nettoOra)} kW</div><div style="font-size:10px;color:#aab0b8">media ultima ora</div></div>
+        </div>
+        ${eco ? `<div style="font-size:11px;color:#8a9099;letter-spacing:1.2px;text-transform:uppercase;margin-top:12px">Modalità eco</div>${eco}` : ''}`;
+    ]]]
+styles:
+  card:
+    - background: '#1c1f24'
+    - border-radius: 16px
+    - padding: 16px
+    - border: 1px solid
+    - box-shadow: none
+  grid:
+    - grid-template-areas: '"corpo"'
+  custom_fields:
+    corpo:
+      - justify-self: stretch
+      - text-align: left
